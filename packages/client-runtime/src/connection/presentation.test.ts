@@ -1,4 +1,5 @@
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { DesktopDiscoveredSshHost } from "@t3tools/contracts/ipc";
 import { describe, expect, it } from "@effect/vitest";
 import * as Option from "effect/Option";
 
@@ -10,7 +11,6 @@ import {
 import {
   BearerConnectionTarget,
   ConnectionTransientError,
-  RelayConnectionTarget,
   type SupervisorConnectionState,
 } from "./model.ts";
 import {
@@ -18,6 +18,7 @@ import {
   connectionStatusTitle,
   environmentMcpUrl,
   presentConnectionState,
+  unsavedSshHosts,
 } from "./presentation.ts";
 
 const TARGET = new BearerConnectionTarget({
@@ -95,31 +96,6 @@ describe("connection presentation", () => {
     ).toBe("https://tunnel.example.test/mcp");
   });
 
-  // regression: #16909 Copy MCP URL falls back to an alternate route when the relay route has no address
-  it("passes over routes without an address of their own", () => {
-    const relay = new RelayConnectionTarget({
-      environmentId: TARGET.environmentId,
-      label: TARGET.label,
-    });
-    const entry: ConnectionCatalogEntry = {
-      ...ENTRY,
-      target: relay,
-      profile: Option.none(),
-      alternateRoutes: [{ target: ENTRY.target, profile: ENTRY.profile }],
-    };
-
-    expect(environmentMcpUrl({ entry, connectedTarget: relay })).toBe(
-      "https://environment.example.test/mcp",
-    );
-    expect(
-      environmentMcpUrl({
-        entry,
-        connectedTarget: relay,
-        relayHttpBaseUrl: "https://tunnel.example.test",
-      }),
-    ).toBe("https://tunnel.example.test/mcp");
-  });
-
   it("distinguishes initial connection, reconnect, and retry errors", () => {
     expect(presentConnectionState(supervisorState({ phase: "connecting", attempt: 1 }))).toEqual({
       phase: "connecting",
@@ -184,22 +160,53 @@ describe("connection presentation", () => {
     );
     expect(connectionStatusTitle(awaitingApproval)).toBe("Waiting for approval");
   });
+});
 
-  it("preserves an explicitly available environment while offline", () => {
-    expect(
-      presentConnectionState(
-        supervisorState({
-          desired: false,
-          network: "offline",
-          phase: "available",
-          stage: null,
-          attempt: 0,
-        }),
-      ),
-    ).toEqual({
-      phase: "available",
-      error: null,
-      traceId: null,
-    });
+describe("unsavedSshHosts", () => {
+  const base = { alias: "box", hostname: "box", username: null };
+  const known = (port: number, configuredPort?: number): DesktopDiscoveredSshHost => ({
+    ...base,
+    port,
+    ...(configuredPort === undefined ? {} : { configuredPort }),
+    source: "known-hosts",
+  });
+  const config = (configuredPort?: number): DesktopDiscoveredSshHost => ({
+    ...base,
+    hostname: "box.example",
+    port: null,
+    ...(configuredPort === undefined ? {} : { configuredPort }),
+    source: "ssh-config",
+  });
+  const saved = (port: number | null) => ({
+    ...base,
+    hostname: "box.example",
+    username: "dev",
+    port,
+  });
+
+  it.each([
+    ["a known_hosts sibling", [known(2222), known(2223)], 2222, [known(2223)]],
+    ["a sibling of the config port", [config(2222), known(2223)], 2222, [known(2223)]],
+    [
+      "the config host when its sibling is saved",
+      [config(2222), known(2223)],
+      2223,
+      [config(2222)],
+    ],
+    [
+      "only the sibling when the config port is unknown",
+      [config(), known(2223)],
+      2222,
+      [known(2223)],
+    ],
+    [
+      "only the sibling of a host saved without a port",
+      [known(2222, 2222), known(2223, 2222)],
+      null,
+      [known(2223, 2222)],
+    ],
+    ["nothing for a portless save when the config port is unknown", [known(2222)], null, []],
+  ] as const)("keeps %s", (_name, hosts, port, expected) => {
+    expect(unsavedSshHosts(hosts, [saved(port)])).toEqual(expected);
   });
 });

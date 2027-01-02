@@ -1,20 +1,16 @@
 import { BearerConnectionTarget } from "@t3tools/client-runtime/connection";
-import { VoiceInputController } from "@t3tools/client-runtime/voice-input";
+import { VoiceInputController, voiceConnectionLost } from "@t3tools/client-runtime/voice-input";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
-  EnvironmentId,
   type EnvironmentSpeechStatus,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/speech";
 import { decodeSpeechPcmRequest } from "@t3tools/shared/speech";
 import { expect, it, vi } from "vite-plus/test";
 
 import { stubGlobal } from "../../test/render";
-import { resolveAppleSpeechLocale } from "./appleSpeech";
 import { createBrowserPcmCapture } from "./browserPcmCapture";
-import {
-  createAppleSpeechVoiceInputPlatform,
-  createBrowserVoiceInputPlatform,
-} from "./browserVoiceInput";
+import { createBrowserVoiceInputPlatform } from "./browserVoiceInput";
 
 vi.mock("../connection/runtime", async () => {
   const [{ Atom }, { layerRemoteHttpClient }] = await Promise.all([
@@ -35,7 +31,7 @@ function capture() {
   resources.use(
     stubGlobal(
       "AudioContext",
-      class {
+      class extends EventTarget {
         audioWorklet = { addModule: async () => {} };
         createMediaStreamSource() {
           return { connect() {} };
@@ -63,14 +59,17 @@ function capture() {
       },
     ),
   );
-  resources.use(
-    vi.spyOn(navigator.mediaDevices, "getUserMedia").mockResolvedValue({
-      getTracks: () => [{ stop: stopTrack, addEventListener() {} }],
-    } as unknown as MediaStream),
+  const media = {
+    getTracks: () => [{ stop: stopTrack, addEventListener() {} }],
+  } as unknown as MediaStream;
+  const getUserMedia = resources.use(
+    vi.spyOn(navigator.mediaDevices, "getUserMedia").mockResolvedValue(media),
   );
   return {
     feed: (data: Float32Array) => receive?.({ data }),
     stopTrack,
+    media,
+    getUserMedia,
     [Symbol.dispose]: () => resources.dispose(),
   };
 }
@@ -130,13 +129,12 @@ it("retains all PCM until stop, retries batch audio, and captures preferences be
   });
   const onError = vi.fn();
   const platform = createBrowserVoiceInputPlatform({
-    prepared,
+    getPrepared: () => prepared,
     hasAudioConsent: () => true,
     getStreamingEnabled: () => streaming,
     getTranscriptionOptions: () => options,
     getMicrophoneId: () => "",
     onLevel() {},
-    onDurationLimit() {},
     onText() {},
     onError,
   });
@@ -176,7 +174,11 @@ it("retains all PCM until stop, retries batch audio, and captures preferences be
   expect(platform.recorder.uri).not.toBeNull();
   await controller.start();
   expect(controller.currentState.phase).toBe("idle");
-  expect(commitDraft).toHaveBeenCalledWith("bonjour", { start: 7, end: 7 });
+  expect(commitDraft).toHaveBeenCalledExactlyOnceWith(
+    "bonjour",
+    { start: 7, end: 7 },
+    expect.any(Function),
+  );
   expect(requests).toHaveLength(2);
   for (const request of requests) {
     expect([...new Float32Array(request.pcm.slice().buffer)]).toEqual([
@@ -198,71 +200,63 @@ it("retains all PCM until stop, retries batch audio, and captures preferences be
   expect(platform.recorder.uri).toBeNull();
 });
 
-it.each([
-  ["fr", ["en-US"], "fr"],
-  ["auto", ["nl-NL", "en-US"], "en-US"],
-] as const)(
-  "resolves Apple Speech language %s with Mac preferences %j",
-  (preference, system, expected) => {
-    expect(resolveAppleSpeechLocale(["en-US", "fr-FR"], preference, system)).toBe(expected);
-  },
-);
-
-it.each(["prepare", "transcribe"] as const)(
-  "cancels Apple Speech while native %s is pending",
-  async (stage) => {
-    const entered = Promise.withResolvers<void>();
-    const pending = Promise.withResolvers<{ ok: true; value: string }>();
-    using _bridge = stubGlobal("desktopBridge", {
-      appleSpeech: {
-        prepare: async () => {
-          if (stage !== "prepare") return { ok: true, value: "en-US" };
-          entered.resolve();
-          return pending.promise;
-        },
-        transcribe: async () => {
-          entered.resolve();
-          return pending.promise;
-        },
-      },
+it.each(["has no connection", "answers as it is cancelled"])(
+  "sends the recording later when the first host check %s",
+  async (how) => {
+    using microphone = capture();
+    const onError = vi.fn();
+    const abort = new AbortController();
+    const answer = Promise.withResolvers<Response>();
+    let reconnected = false;
+    const fetch = globalThis.fetch;
+    using _network = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const { url } = new Request(input, init);
+      if (url.endsWith("/api/voice/status")) return answer.promise;
+      if (url.endsWith("/api/voice/transcribe")) return Response.json({ text: "hello" });
+      return fetch(input, init);
     });
-    const platform = createAppleSpeechVoiceInputPlatform({
+    const platform = createBrowserVoiceInputPlatform({
+      getPrepared: () => {
+        if (how === "has no connection" && !reconnected) throw voiceConnectionLost();
+        return prepared;
+      },
+      getStatusListener: () => () => abort.abort(),
       hasAudioConsent: () => true,
+      getStreamingEnabled: () => true,
       getTranscriptionOptions: () => DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
       getMicrophoneId: () => "",
       onLevel() {},
-      onDurationLimit() {},
-      onError() {},
+      onText() {},
+      onError,
     });
-    const abort = new AbortController();
-    using _cleanup = {
-      [Symbol.dispose]: () => {
-        abort.abort();
-        pending.resolve({ ok: true, value: "late" });
-        platform.cancelRecording();
-      },
-    };
-    const options = { signal: abort.signal };
-    const transcription = await platform.transcriber.prepare(options);
-    const uri = URL.createObjectURL(new Blob([new Float32Array([0.5])]));
-    using _blob = { [Symbol.dispose]: () => URL.revokeObjectURL(uri) };
-    const result = transcription.transcribe(uri, options);
-    await entered.promise;
-    abort.abort();
-    await expect(result).rejects.toThrow();
+    const transcription = await platform.transcriber.prepare({ signal: abort.signal });
+    await platform.recorder.prepareToRecordAsync();
+    platform.recorder.record();
+    microphone.feed(new Float32Array([0.1]));
+    await platform.recorder.stop();
+    const uri = platform.recorder.uri!;
+    // Retry comes after the failed attempt was cleaned up, which aborts its requests.
+    if (how === "answers as it is cancelled") {
+      answer.resolve(Response.json(status));
+      await vi.waitFor(() => expect(abort.signal.aborted).toBe(true));
+    } else abort.abort();
+    reconnected = true;
+    const retry = { signal: new AbortController().signal };
+    await expect(transcription.transcribe(uri, retry)).resolves.toBe("hello");
+    expect(onError).not.toHaveBeenCalled();
+    platform.deleteRecording(uri);
   },
 );
 
 it("streams the opening audio in order when the destination becomes ready during capture", async () => {
   using microphone = capture();
   const feed = vi.fn();
-  const finish = vi.fn(async () => "hello");
+  const finish = vi.fn(async () => "hello").mockRejectedValueOnce(new Error("stream dropped"));
   const ready = Promise.withResolvers<void>();
   const platform = createBrowserPcmCapture(
     {
       getMicrophoneId: () => "",
       onLevel() {},
-      onDurationLimit() {},
       onError() {},
     },
     async () => {
@@ -279,7 +273,7 @@ it("streams the opening audio in order when the destination becomes ready during
   };
   const transcription = await platform.transcriber.prepare({ signal: abort.signal });
   await platform.recorder.prepareToRecordAsync(abort.signal);
-  platform.recorder.record({ forDuration: 1 });
+  platform.recorder.record();
   const opening = new Float32Array([0.1]);
   const continuing = new Float32Array([0.2]);
   microphone.feed(opening);
@@ -289,19 +283,33 @@ it("streams the opening audio in order when the destination becomes ready during
   microphone.feed(continuing);
   await platform.recorder.stop();
   expect(feed.mock.calls).toEqual([[opening], [continuing]]);
+  // Saving copies the whole recording, so Stop leaves it until the stream fails.
   expect(platform.recorder.uri).toBeNull();
-  await expect(transcription.streaming?.finish({ signal: abort.signal })).resolves.toBe("hello");
+  await expect(transcription.streaming!.finish({ signal: abort.signal })).rejects.toThrow(
+    "stream dropped",
+  );
+  const kept = await (await fetch(platform.recorder.uri!)).arrayBuffer();
+  expect(new Float32Array(kept)).toEqual(new Float32Array([0.1, 0.2]));
+  platform.deleteRecording(platform.recorder.uri!);
+  await expect(transcription.streaming!.finish({ signal: abort.signal })).resolves.toBe("hello");
+  expect(platform.recorder.uri).toBeNull();
 });
 
 it.each([
   { native: true, enabled: true, buffered: true, live: true },
   { native: true, enabled: false, buffered: true, live: false },
   { native: false, enabled: false, buffered: true, live: true },
-  { native: false, enabled: true, buffered: true, live: true },
   { native: false, enabled: false, buffered: false, live: false },
+  // A stream for a replaced connection would outlive the cancel that the change already ran.
+  { native: true, enabled: true, buffered: true, live: false, replaced: true },
 ])(
-  "selects the destination model's processing path: %j",
-  async ({ native, enabled, buffered, live }) => {
+  "selects the destination model's processing path and streams only once audio flows: %j",
+  async ({ native, enabled, buffered, live, replaced }) => {
+    let connection = prepared;
+    using microphone = capture();
+    const prompt = Promise.withResolvers<MediaStream>();
+    microphone.getUserMedia.mockReturnValueOnce(prompt.promise);
+    const onStatus = vi.fn();
     const sockets: string[] = [];
     using _socket = stubGlobal(
       "WebSocket",
@@ -321,15 +329,17 @@ it.each([
           supportsStreaming: native,
           supportsBufferedStreaming: buffered,
         });
-      if (request.url.includes("/api/auth/websocket-ticket/"))
+      if (request.url.includes("/api/auth/websocket-ticket/")) {
+        if (replaced) connection = { ...prepared };
         return Response.json({ ticket: "stream-ticket", expiresAt: "2030-01-01T00:00:00.000Z" });
+      }
       throw new Error(`Unexpected request: ${request.url}`);
     });
     const abort = new AbortController();
-    using _abort = { [Symbol.dispose]: () => abort.abort() };
     const platform = createBrowserVoiceInputPlatform({
-      prepared,
+      getPrepared: () => connection,
       hasAudioConsent: () => true,
+      getStatusListener: () => onStatus,
       getStreamingEnabled: () => enabled,
       getTranscriptionOptions: () => ({
         ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
@@ -338,12 +348,24 @@ it.each([
       }),
       getMicrophoneId: () => "",
       onLevel() {},
-      onDurationLimit() {},
       onText() {},
       onError() {},
     });
+    using _abort = {
+      [Symbol.dispose]: () => {
+        abort.abort();
+        platform.cancelRecording();
+      },
+    };
     const transcription = await platform.transcriber.prepare({ signal: abort.signal });
-    await vi.waitFor(() => expect(transcription.locale).toBe(native && enabled ? "fr" : "en"));
+    const preparing = platform.recorder.prepareToRecordAsync(abort.signal);
+    await vi.waitFor(() => expect(onStatus).toHaveBeenCalledOnce());
+    // An unanswered microphone prompt can outlast the environment's 15 second idle timeout.
+    expect(sockets).toEqual([]);
+    prompt.resolve(microphone.media);
+    await preparing;
+    platform.recorder.record();
+    await vi.waitFor(() => expect(transcription.locale).toBe(native && live ? "fr" : "en"));
     expect(Boolean(transcription.streaming)).toBe(live);
     expect(sockets).toEqual(
       live ? ["wss://transcription.example.test/ws/voice?wsTicket=stream-ticket"] : [],
